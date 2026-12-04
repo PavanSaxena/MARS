@@ -9,6 +9,44 @@ from app.core.logging_config import get_logger
 logger = get_logger("reasoning.aggregator")
 
 
+_DEPARTMENT_OUTPUTS = (
+    ("Finance", "finance_output"),
+    ("Legal", "legal_output"),
+    ("Operations", "operations_output"),
+    ("R&D", "rd_output"),
+)
+
+
+def _collect_retrieved_cases(state: State) -> Dict[str, List[dict]]:
+    """Collect agent evidence without inventing fields or repeating case IDs."""
+    collected: Dict[str, List[dict]] = {}
+    for department, output_key in _DEPARTMENT_OUTPUTS:
+        output = state.get(output_key) or {}
+        if not isinstance(output, dict):
+            continue
+        cases = output.get("retrieved_cases") or output.get("historical_case_evidence") or []
+        if not isinstance(cases, list):
+            continue
+
+        seen_ids = set()
+        department_cases = []
+        for case in cases:
+            if not isinstance(case, dict):
+                continue
+            case_copy = dict(case)
+            case_id = case_copy.get("case_id")
+            if case_id is not None:
+                if case_id in seen_ids:
+                    continue
+                seen_ids.add(case_id)
+            if not case_copy.get("department"):
+                case_copy["department"] = department
+            department_cases.append(case_copy)
+        if department_cases:
+            collected[department] = department_cases
+    return collected
+
+
 def _confidence_value(output: dict) -> float:
     """
     Extract the effective confidence for ranking.
@@ -95,10 +133,8 @@ def aggregator_agent(state: State) -> Dict:
     - Synthesizes cross-departmental tensions and produces a grounded strategic decision
     """
     departments: List[Tuple[str, dict]] = [
-        ("Finance", state.get("finance_output") or {}),
-        ("Legal", state.get("legal_output") or {}),
-        ("Operations", state.get("operations_output") or {}),
-        ("R&D", state.get("rd_output") or {}),
+        (department, state.get(output_key) or {})
+        for department, output_key in _DEPARTMENT_OUTPUTS
     ]
 
     priority = {"Legal": 0, "Finance": 1, "Operations": 2, "R&D": 3}
@@ -207,16 +243,8 @@ Final Decision:
     else:
         final_text = str(raw_content)
 
-    retrieved_cases_map: Dict[str, List[dict]] = {}
-    for name, out in departments:
-        if isinstance(out, dict):
-            cases = out.get("retrieved_cases") or out.get("historical_case_evidence") or []
-            if cases:
-                retrieved_cases_map[name] = cases
-
     return {
         "final_output": final_text,
-        "final_decision": final_text,
-        "retrieved_cases": retrieved_cases_map,
+        "retrieved_cases": _collect_retrieved_cases(state),
         "messages": [response],
     }

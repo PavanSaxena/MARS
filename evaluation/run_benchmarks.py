@@ -100,17 +100,17 @@ def generate_report(retrieval_data: Optional[dict] = None, generation_data: Opti
 
     # ---- 1. Retrieval Section ----
     if retrieval_data:
-        corpus_size = retrieval_data.get("dataset_size", 2080)
+        corpus_size = retrieval_data.get("corpus_size", retrieval_data.get("dataset_size", 2080))
         lines += [
             "## 1. Information Retrieval Benchmark",
             "",
             "> **Standard:** BEIR (Thakur et al., NeurIPS 2021) · RAGChecker (Ru et al., NeurIPS 2024)  ",
-            f"> **Corpus:** {corpus_size} historical decisions (full 2023-2026 dataset)",
+            f"> **Corpus:** {corpus_size} historical decisions (leakage-safe chronological evaluation)",
             "",
-            "| System | Recall@1 | Recall@3 | Recall@5 | MRR | nDCG@5 | Dept Routing Prec | Cross-Dept Rec | Mean Latency (ms) |",
+            "| System | Hit@1 | Hit@3 | Hit@5 | MRR | nDCG@5 | Dept Routing Prec | Cross-Dept Rec | Mean Latency (ms) |",
             "|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|",
         ]
-        r_keys = ["recall_at_1", "recall_at_3", "recall_at_5", "mrr", "ndcg_at_5",
+        r_keys = ["hit_at_1", "hit_at_3", "hit_at_5", "mrr", "ndcg_at_5",
                   "dept_routing_precision", "cross_dept_recall", "mean_latency_ms"]
         for m in retrieval_data.get("metrics", []):
             label = m.get("system", "")

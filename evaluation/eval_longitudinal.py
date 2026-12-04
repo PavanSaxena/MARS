@@ -98,60 +98,61 @@ def load_stratified_dataset(
     return train_cases, test_cases
 
 
-def simulate_precedent_retrieval(case: Dict[str, Any], reference_quarter: str = "2026Q2") -> Tuple[float, float, float]:
-    """
-    Simulates feature tuple [Similarity, Recency, PastSuccess] for a given historical case:
-    1. Similarity: In-domain semantic relevance proxy (centered at 0.72 with department variance).
-    2. Recency: Exact quarterly exponential decay from case quarter to reference quarter.
-    3. PastSuccess: Ground truth outcome label (1.0 for success, 0.0 for failure).
-    """
-    dept = case["department"].lower() if case.get("department") else "finance"
-    action = case["action_type"].lower() if case.get("action_type") else "expand"
+def _extract_leakage_safe_features(
+    target: Any,
+    all_cases: List[Any],
+    bm25_cache: Dict[str, Any],
+    *,
+    decay_lambda: float = 0.05,
+    k: int = 10,
+) -> Tuple[float, float, float]:
+    """Compute [Similarity, Recency, PastSuccess] strictly from prior visible precedents."""
+    from evaluation.dataset import replay_query_text, visible_corpus
+    from evaluation.dynamic_weighting_ablation import _feature_tuple
+    from evaluation.eval_retrieval import BM25Index
 
-    base_sim = 0.70
-    if dept in ("finance", "operations"):
-        base_sim += 0.05
-    if action in ("expand", "investigate"):
-        base_sim += 0.04
+    if target.decision_date not in bm25_cache:
+        corpus = visible_corpus(all_cases, as_of_date=target.decision_date, include_visible_outcomes=True)
+        bm25_cache[target.decision_date] = (corpus, BM25Index(corpus) if corpus else None)
+    else:
+        corpus, _ = bm25_cache[target.decision_date]
 
-    case_mod = (abs(hash(case["case_id"])) % 100) / 500.0 - 0.10
-    sim = max(0.40, min(0.95, base_sim + case_mod))
+    _, index = bm25_cache[target.decision_date]
+    if index is None or not corpus:
+        return (0.0, 0.0, 0.5)
 
-    rec = compute_recency([{"quarter": case["quarter"]}], reference_quarter=reference_quarter, decay_lambda=0.05)
-    succ = float(case["ground_truth_label"])
-
-    return sim, rec, succ
+    query = replay_query_text(target)
+    retrieved_docs = [doc for doc, _ in index.retrieve(query, k=k + 1) if doc.get("case_id") != target.case_id][:k]
+    sim, rec, succ, _ = _feature_tuple(target, query, retrieved_docs)
+    return (sim, rec, succ)
 
 
 def run_longitudinal_evaluation(
     dataset_dir: str | None = None,
     output_dir: str | None = None,
 ) -> Dict[str, Any]:
-    """Execute complete temporal backtesting comparing Uniform, Similarity-only, and MARS."""
-    if dataset_dir is None:
-        dataset_dir = str(mars_root / "dataset")
+    """Execute leakage-safe temporal backtesting comparing Uniform, Similarity-only, and MARS."""
+    from evaluation.dataset import DATASET_DIR, load_cases, split_cases
 
-    decisions_path = os.path.join(dataset_dir, "decisions.csv")
-    outcomes_path = os.path.join(dataset_dir, "outcomes.csv")
-    if not os.path.exists(decisions_path):
-        decisions_path = os.path.join(dataset_dir, "Decisions", "decisions.csv")
-        outcomes_path = os.path.join(dataset_dir, "Outcome", "outcomes.csv")
+    data_path = Path(dataset_dir) if dataset_dir else DATASET_DIR
+    all_cases = load_cases(data_path)
+    splits = split_cases(all_cases)
+    train_cases = splits["train"]
+    test_cases = splits["validation"] + splits["test"]
 
-    train_cases, test_cases = load_stratified_dataset(decisions_path, outcomes_path)
-
-    # 1. Feature extraction for train split
+    bm25_cache: Dict[str, Any] = {}
     training_case_dicts = []
     train_features = []
     train_labels = []
     for c in train_cases:
-        sim, rec, succ = simulate_precedent_retrieval(c, reference_quarter="2025Q1")
+        sim, rec, succ = _extract_leakage_safe_features(c, all_cases, bm25_cache)
         train_features.append((sim, rec, succ))
-        train_labels.append(c["ground_truth_label"])
+        train_labels.append(c.outcome_binary)
         training_case_dicts.append({
             "metadata": {
                 "similarity": sim,
-                "quarter": c["quarter"],
-                "outcome": "success" if c["ground_truth_label"] == 1 else "failure",
+                "quarter": f"{c.decision_dt.year}Q{(c.decision_dt.month - 1) // 3 + 1}",
+                "outcome": "success" if succ >= 0.5 else "failure",
             }
         })
 
@@ -159,7 +160,7 @@ def run_longitudinal_evaluation(
     init_preds = [round(sum(w * x for w, x in zip(initial_weights, f)), 4) for f in train_features]
     train_init_loss = compute_nll(init_preds, train_labels)
 
-    # 2. Optimize MARS weights on train split (2023-2024)
+    # Optimize MARS weights on prior train split only
     optimized_weights = optimize_weights_from_outcomes(
         training_case_dicts, default_weights=initial_weights
     )
@@ -168,21 +169,22 @@ def run_longitudinal_evaluation(
 
     w_opt = list(optimized_weights)
     w_uniform = [0.3333, 0.3333, 0.3334]
-    w_sim_only = [1.0, 0.0, 0.0]
 
-    # 3. Calibrate Conformal Predictor on Train set
-    train_confidences_mars = [
-        round(w_opt[0] * f[0] + w_opt[1] * f[1] + w_opt[2] * f[2], 4)
-        for f in train_features
-    ]
+    # Calibrate Conformal Predictor on Train/Validation set (not test)
+    val_cases = splits["validation"]
+    val_features = [_extract_leakage_safe_features(c, all_cases, bm25_cache) for c in val_cases]
+    val_labels = [c.outcome_binary for c in val_cases]
+    val_confidences = [round(w_opt[0] * f[0] + w_opt[1] * f[1] + w_opt[2] * f[2], 4) for f in val_features]
+
     conformal_controller = ConformalRiskController(alpha=0.05)
     calibrated_q_hat = conformal_controller.calibrate_from_historical_data(
-        train_confidences_mars, train_labels, department="global"
+        val_confidences, val_labels, department="global"
     )
 
-    # 4. Out-of-Sample Testing on Unseen Future Quarters (2025-2026)
-    test_labels = [c["ground_truth_label"] for c in test_cases]
-    test_features = [simulate_precedent_retrieval(c, reference_quarter="2026Q2") for c in test_cases]
+    # Out-of-sample testing on held-out test quarters (2025-07+)
+    held_out_test = splits["test"]
+    test_labels = [c.outcome_binary for c in held_out_test]
+    test_features = [_extract_leakage_safe_features(c, all_cases, bm25_cache) for c in held_out_test]
 
     preds_uniform = [round(sum(w * x for w, x in zip(w_uniform, f)), 4) for f in test_features]
     preds_sim_only = [round(f[0], 4) for f in test_features]
@@ -210,15 +212,16 @@ def run_longitudinal_evaluation(
 
     return {
         "dataset_summary": {
-            "total_cases": len(train_cases) + len(test_cases),
+            "total_cases": len(all_cases),
             "train_cases_2023_2024": len(train_cases),
-            "test_cases_2025_2026": len(test_cases),
-            "test_ground_truth_success_rate": round(sum(test_labels) / len(test_labels), 4),
+            "validation_cases_2025_h1": len(val_cases),
+            "test_cases_2025_2026": len(held_out_test),
+            "test_ground_truth_success_rate": round(sum(test_labels) / max(1, len(test_labels)), 4),
         },
         "training_optimization": {
             "initial_loss_bce": train_init_loss,
             "final_loss_bce": train_final_loss,
-            "loss_reduction_pct": round((1.0 - train_final_loss / train_init_loss) * 100, 2),
+            "loss_reduction_pct": round((1.0 - train_final_loss / max(1e-9, train_init_loss)) * 100, 2),
             "calibrated_weights": [round(w, 4) for w in w_opt],
         },
         "conformal_calibration": {
@@ -246,8 +249,8 @@ def run_longitudinal_evaluation(
                 "mce": curve_mars["mce"],
                 "brier_score": curve_mars["brier_score"],
                 "nll": curve_mars["nll"],
-                "ece_reduction_vs_uniform_pct": round((1.0 - curve_mars["ece"] / curve_uniform["ece"]) * 100, 2),
-                "brier_improvement_vs_sim_only_pct": round((1.0 - curve_mars["brier_score"] / curve_sim_only["brier_score"]) * 100, 2),
+                "ece_reduction_vs_uniform_pct": round((1.0 - curve_mars["ece"] / max(1e-9, curve_uniform["ece"])) * 100, 2),
+                "brier_improvement_vs_sim_only_pct": round((1.0 - curve_mars["brier_score"] / max(1e-9, curve_sim_only["brier_score"])) * 100, 2),
             },
         },
     }

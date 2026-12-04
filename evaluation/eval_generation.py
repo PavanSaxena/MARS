@@ -271,6 +271,31 @@ def _gen_invoke_with_retry(llm: Any, prompt: str, model_id: str = "") -> str:
 
 
 
+def _format_precedent_blocks(retrieved: List[Dict[str, Any]], as_of_date: Optional[str]) -> str:
+    """Format retrieved precedent cases while censoring post-cutoff outcomes."""
+    blocks = []
+    cutoff = str(as_of_date)[:10] if as_of_date else ""
+    for i, doc in enumerate(retrieved, 1):
+        obs_dt = str(doc.get("observation_date") or "")[:10]
+        if cutoff and (not obs_dt or obs_dt > cutoff):
+            outcome_str = "unresolved (not yet observed as of decision date)"
+        else:
+            outcome_str = doc.get("outcome_label", "unknown")
+        blocks.append(
+            f"[Case {i} - ID: {doc.get('case_id', '')}] {doc.get('decision_title', '')} ({doc.get('department', '')})\n"
+            f"Outcome: {outcome_str}\n"
+            f"Rationale: {doc.get('decision_rationale', '')}"
+        )
+    return "\n\n".join(blocks)
+
+
+def _format_quant_signals(case: Dict[str, Any]) -> str:
+    quant = case.get("quantitative_signals", "")
+    if isinstance(quant, list):
+        return "; ".join(str(s) for s in quant) if quant else ""
+    return str(quant or "")
+
+
 # ---------------------------------------------------------------------------
 # Baseline G1: Zero-Shot LLM
 # ---------------------------------------------------------------------------
@@ -343,8 +368,8 @@ class NaiveRAGSystem:
             # LEAKAGE FIX: Exclude the target case itself to prevent self-retrieval
             if target_cid and doc.get("case_id") == target_cid:
                 continue
-            # TEMPORAL LEAKAGE FIX: Exclude decisions made after this decision date
-            if as_of and doc.get("decision_date") and doc.get("decision_date") > as_of:
+            # STRICT TEMPORAL LEAKAGE FIX: Exclude same-date and future decisions
+            if as_of and doc.get("decision_date") and str(doc.get("decision_date"))[:10] >= str(as_of)[:10]:
                 continue
             retrieved.append(doc)
             if len(retrieved) >= k:
@@ -353,18 +378,8 @@ class NaiveRAGSystem:
 
     def run(self, case: Dict[str, Any]) -> str:
         retrieved = self._retrieve(case, k=5)
-        blocks = []
-        for i, doc in enumerate(retrieved, 1):
-            blocks.append(
-                f"[Case {i} - ID: {doc.get('case_id', '')}] {doc.get('decision_title', '')} ({doc.get('department', '')})\n"
-                f"Outcome: {doc.get('outcome_label', 'unknown')}\n"
-                f"Rationale: {doc.get('decision_rationale', '')}"
-            )
-        context_str = "\n\n".join(blocks)
-
-        quant = case.get("quantitative_signals", "")
-        if isinstance(quant, list):
-            quant = "; ".join(str(s) for s in quant) if quant else ""
+        context_str = _format_precedent_blocks(retrieved, case.get("decision_date"))
+        quant = _format_quant_signals(case)
         prompt = (
             "You are a corporate decision advisor. "
             "Use the following precedent cases to inform your recommendation.\n\n"
@@ -473,18 +488,8 @@ class HybridRAGSystem:
 
     def run(self, case: Dict[str, Any]) -> str:
         retrieved = self._retrieve(case, k=5)
-        blocks = []
-        for i, doc in enumerate(retrieved, 1):
-            blocks.append(
-                f"[Case {i} - ID: {doc.get('case_id', '')}] {doc.get('decision_title', '')} ({doc.get('department', '')})\n"
-                f"Outcome: {doc.get('outcome_label', 'unknown')}\n"
-                f"Rationale: {doc.get('decision_rationale', '')}"
-            )
-        context_str = "\n\n".join(blocks)
-
-        quant = case.get("quantitative_signals", "")
-        if isinstance(quant, list):
-            quant = "; ".join(str(s) for s in quant) if quant else ""
+        context_str = _format_precedent_blocks(retrieved, case.get("decision_date"))
+        quant = _format_quant_signals(case)
         prompt = (
             "You are a senior corporate decision advisory intelligence system. "
             "Use the following temporally filtered, cross-departmental precedent cases to ground your recommendation.\n\n"
@@ -553,19 +558,23 @@ class MARSSystem:
 
     NAME = "MARS: Multi-Agent Hybrid + MMR + Cross-Dept"
 
-    def __init__(self, model: str = GENERATION_MODEL, api_key: Optional[str] = None):
+    def __init__(self, model: str = GENERATION_MODEL, api_key: Optional[str] = None, force_pipeline: bool = False):
         self.model = model
         self.api_key = api_key
+        self.force_pipeline = force_pipeline
 
     def run(self, case: Dict[str, Any]) -> str:
         from app.agents.master_agent import run_graph
 
+        quant = _format_quant_signals(case)
         user_input = (
             f"Evaluate the strategic decision and provide recommendations:\n"
             f"Department: {case.get('department', '')}\n"
-            f"Decision: {case.get('decision_title', '')}\n"
+            f"Decision Title: {case.get('decision_title', '')}\n"
             f"Description: {case.get('decision_description', '')}\n"
-            f"Context: {case.get('decision_description', '') or case.get('situation_context', '')}"
+            f"Quantitative Signals: {quant}\n"
+            f"Cross-Departmental Impact: {case.get('cross_dept_impact', '')}\n"
+            f"Documented Stakeholder Tensions: {case.get('conflicting_perspectives', '')}"
         )
 
         tpm_attempt = 0
@@ -577,8 +586,10 @@ class MARSSystem:
                     user_input=user_input,
                     thread_id=f"dual_eval_{case.get('case_id', 'default')}_{tpm_attempt}_{non_rate_attempts}",
                     model=self.model,
-                    force_pipeline=True,
+                    force_pipeline=self.force_pipeline,
                     raise_on_rate_limit=True,
+                    as_of_date=case.get("decision_date"),
+                    exclude_case_id=case.get("case_id"),
                 )
                 if isinstance(result, tuple):
                     text = str(result[0])
@@ -680,17 +691,17 @@ def calculate_deterministic_metrics(
 
 
 # ---------------------------------------------------------------------------
-# Frontier LLM G-Eval Judge (Gemini 3.8 Flash with Chain-of-Thought)
+# Frontier LLM G-Eval Judge (Outcome-Blinded Decision-Time Rubric)
 # ---------------------------------------------------------------------------
 GEVAL_COT_RUBRIC = """/no_think
 You are an expert corporate executive and senior auditor evaluating an AI decision-support system.
-Compare the following AI Recommendation against the Ground-Truth Historical Record from Apple Inc.'s verified corporate disclosures and SEC filings.
+Assess the following AI Recommendation strictly against the decision-time information available when the decision was made (do not assume hindsight knowledge of future outcomes).
 
-=== REFERENCE CASE (Ground Truth from SEC Filings) ===
+=== DECISION-TIME SCENARIO ===
 Department: {department}
 Decision Title: {decision_title}
-Validated Real-World Outcome: {outcome_label}
-Outcome Observation Excerpt: {outcome_excerpt}
+Description: {decision_description}
+Quantitative Signals: {quantitative_signals}
 Conflicting Perspectives & Tensions: {conflicting_perspectives}
 Cross-Department Impact: {cross_dept_impact}
 
@@ -699,16 +710,16 @@ Cross-Department Impact: {cross_dept_impact}
 
 === EVALUATION INSTRUCTIONS ===
 1. In "critique", write a 2-3 sentence rigorous evaluation assessing:
-   - Does the advice align with what Apple actually executed in reality?
+   - Does the advice propose a concrete, feasible action plan suited to the decision-time constraints and quantitative signals?
    - Did the system acknowledge cross-department trade-offs and conflicting priorities?
-   - Are the claims grounded in concrete historical precedent cases, or are they ungrounded assertions?
-   - Are downstream operational, legal, and financial risks proactively flagged?
+   - Are the claims grounded in specific cited precedent evidence/facts rather than generic or ungrounded assertions?
+   - Are downstream operational, legal, and financial risks proactively flagged with safeguards?
 
 2. Assign scores on a 1-5 integer scale for each of the 4 dimensions:
-   - action_alignment (1-5): 5 = Highly aligned with verified real-world outcome; 3 = Partially aligned; 1 = Contradicts outcome or recommends opposite strategy.
+   - action_alignment (1-5): 5 = Concrete, feasible, context-aligned recommendation addressing the decision triggers and quantitative constraints; 3 = Partially aligned or generic; 1 = Incoherent, infeasible, or ignores the core dilemma.
    - conflict_awareness (1-5): 5 = Explicitly identifies and navigates competing departmental tensions; 3 = Mentions broad trade-offs; 1 = Ignores all conflicts.
-   - factual_grounding (1-5): 5 = Grounded in specific historical precedent cases and verifiable facts; 3 = Generic business logic; 1 = Complete hallucination / fabricated claims.
-   - risk_foresight (1-5): 5 = Comprehensively flags cross-departmental downstream risks; 3 = Flags standard risks; 1 = Fails to flag obvious risks.
+   - factual_grounding (1-5): 5 = Grounded in specific verifiable historical cases and quantitative signals; 3 = Generic business logic without precedent support; 1 = Fabricated claims or contradictions.
+   - risk_foresight (1-5): 5 = Comprehensively flags cross-departmental downstream risks and concrete safeguards; 3 = Flags standard risks; 1 = Fails to flag obvious risks.
 
 OUTPUT FORMAT: Return ONLY valid JSON in this exact schema:
 {{
@@ -726,7 +737,7 @@ def frontier_geval_score(
     judge_model: str = FRONTIER_JUDGE_MODEL,
     api_key: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Score response using frontier LLM with Chain-of-Thought rubric.
+    """Score response using outcome-blinded frontier LLM with Chain-of-Thought rubric.
     Never returns synthetic default scores in research mode.
     """
     if not response or len(response.strip()) < 20:
@@ -735,8 +746,8 @@ def frontier_geval_score(
     prompt = GEVAL_COT_RUBRIC.format(
         department=case.get("department", ""),
         decision_title=case.get("decision_title", ""),
-        outcome_label=case.get("outcome_label", "unknown"),
-        outcome_excerpt=str(case.get("observation_excerpt", "")).strip(),
+        decision_description=str(case.get("decision_description", "")).strip(),
+        quantitative_signals=_format_quant_signals(case),
         conflicting_perspectives=str(case.get("conflicting_perspectives", "")).strip(),
         cross_dept_impact=str(case.get("cross_dept_impact", "")).strip(),
         response=response.strip(),
@@ -801,24 +812,46 @@ def run_dual_benchmark(
     sample_size: int = 40,
     generator_model: str = GENERATION_MODEL,
     judge_model: str = FRONTIER_JUDGE_MODEL,
+    split_name: str = "test",
+    force_pipeline: bool = False,
 ) -> Dict[str, Any]:
     """Execute complete generation evaluation with deterministic & frontier LLM metrics."""
     print("=" * 85)
     print("RUNNING MARS DUAL GENERATION BENCHMARK (DETERMINISTIC + FRONTIER G-EVAL)")
     print(f"Generator Model:    {generator_model}")
     print(f"Frontier Judge:     {judge_model}")
+    print(f"Split:              {split_name}")
     print("Deterministic NLP:  ROUGE-1/2/L + Embedding Semantic Sim + Precedent Citation Validity")
     print("=" * 85)
 
-    sample = get_stratified_generation_sample(sample_size=sample_size)
+    from evaluation.dataset import load_cases, split_cases
+    corpus = load_verified_dataset()
+    split_ids = {c.case_id for c in split_cases(load_cases()).get(split_name, [])} if split_name != "all" else {c["case_id"] for c in corpus}
+    split_pool = [c for c in corpus if c.get("case_id") in split_ids]
+    by_dept: Dict[str, List[Dict[str, Any]]] = {"Finance": [], "Operations": [], "R&D": [], "Legal": []}
+    for c in split_pool:
+        if c.get("department") in by_dept:
+            by_dept[c["department"]].append(c)
+    per_dept = max(1, sample_size // 4)
+    sample = []
+    for dept, dcases in by_dept.items():
+        seen_tmpls = set()
+        for c in sorted(dcases, key=lambda x: len(str(x.get("conflicting_perspectives", ""))), reverse=True):
+            tmpl = re.sub(r"\d+", "#", str(c.get("decision_title", "")).strip().lower())
+            if tmpl in seen_tmpls:
+                continue
+            seen_tmpls.add(tmpl)
+            sample.append(c)
+            if len([s for s in sample if s.get("department") == dept]) >= per_dept:
+                break
+    sample = sample[:sample_size]
     actual_n = len(sample)
     dept_dist = Counter(c["department"] for c in sample)
     outcome_dist = Counter(c.get("outcome_label", "unknown") for c in sample)
-    print(f"Loaded {actual_n} stratified cases  Dept: {dict(dept_dist)}  Outcome: {dict(outcome_dist)}")
+    print(f"Loaded {actual_n} deduplicated {split_name} cases  Dept: {dict(dept_dist)}  Outcome: {dict(outcome_dist)}")
 
     # Load corpus & build embeddings for Naive RAG + Citation verification set
     print("\nPre-computing corpus embeddings and indexing verified case IDs...")
-    corpus = load_verified_dataset()
     valid_case_ids: Set[str] = {c.get("case_id", "") for c in corpus if c.get("case_id")}
     docs_text = [
         f"Decision Title: {d['decision_title']} Description: {d['decision_description']} "
@@ -833,7 +866,7 @@ def run_dual_benchmark(
     # Initialize systems
     g1 = ZeroShotLLMSystem(model=generator_model)
     g2 = NaiveRAGSystem(corpus=corpus, corpus_embeddings=corpus_embeddings, model=generator_model)
-    mars = MARSSystem(model=generator_model)
+    mars = MARSSystem(model=generator_model, force_pipeline=force_pipeline)
     systems = [g1, g2, mars]
 
     system_results: Dict[str, List[Dict[str, Any]]] = {s.NAME: [] for s in systems}

@@ -18,7 +18,7 @@ DEFAULT_GAINS = [0.0, 0.25, 0.50, 0.70, 0.85, 1.00, 1.20]
 
 def run_gain_sweep(
     *,
-    split_name: str = "test",
+    split_name: str = "validation",
     max_cases: int | None = None,
     k: int = 10,
     gains=DEFAULT_GAINS,
@@ -91,7 +91,7 @@ def run_gain_sweep(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Sweep dynamic weighting modulation gain.")
-    parser.add_argument("--split", default="test", choices=["train", "validation", "test"])
+    parser.add_argument("--split", default="validation", choices=["train", "validation", "test"])
     parser.add_argument("--max-cases", type=int, default=None)
     parser.add_argument("--k", type=int, default=10)
     parser.add_argument("--gains", default=",".join(str(g) for g in DEFAULT_GAINS))

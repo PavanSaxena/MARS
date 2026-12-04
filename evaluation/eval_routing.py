@@ -274,7 +274,17 @@ def run_multicorp_benchmark() -> Dict[str, Any]:
 # Temporal Dataset Split Routing Runner
 # =============================================================================
 
-def run_routing_evaluation(*, split_name: str = "test", max_queries: int | None = None) -> Dict[str, Any]:
+def _blinded_query_text(case: CaseRecord) -> str:
+    """Query text using only decision title and description (no department/impact labels)."""
+    return f"Decision Inquiry: {case.decision_title}\nBackground: {case.decision_description}"
+
+
+def run_routing_evaluation(
+    *,
+    split_name: str = "test",
+    max_queries: int | None = None,
+    blinded: bool = False,
+) -> Dict[str, Any]:
     """Execute dynamic routing evaluation over chronological split or entire dataset."""
     all_cases = load_cases()
     if split_name in ("all", "full"):
@@ -286,17 +296,20 @@ def run_routing_evaluation(*, split_name: str = "test", max_queries: int | None 
 
     per_case = []
     totals = {"tp": 0, "fp": 0, "fn": 0}
+    per_dept = {d: {"tp": 0, "fp": 0, "fn": 0} for d in DEPT_MAP.values()}
     latency_ms = []
 
     for case in cases:
         target = _target_departments(case)
+        query_text = _blinded_query_text(case) if blinded else replay_query_text(case)
         start = time.perf_counter()
         try:
-            predicted, scores = route_departments_semantically(replay_query_text(case))
+            predicted, scores = route_departments_semantically(query_text)
         except Exception as exc:
             return {
                 "protocol": "MARS leakage-safe semantic routing",
                 "split": split_name,
+                "blinded": blinded,
                 "queries_evaluated": len(per_case),
                 "status": "blocked_by_router_runtime",
                 "error": str(exc),
@@ -311,6 +324,13 @@ def run_routing_evaluation(*, split_name: str = "test", max_queries: int | None 
         totals["tp"] += tp
         totals["fp"] += fp
         totals["fn"] += fn
+        for d in per_dept:
+            if d in target and d in predicted_set:
+                per_dept[d]["tp"] += 1
+            elif d in predicted_set and d not in target:
+                per_dept[d]["fp"] += 1
+            elif d in target and d not in predicted_set:
+                per_dept[d]["fn"] += 1
         per_case.append(
             {
                 "case_id": case.case_id,
@@ -332,9 +352,17 @@ def run_routing_evaluation(*, split_name: str = "test", max_queries: int | None 
     avg_active = sum(len(row["predicted_departments"]) for row in per_case) / max(1, len(per_case))
     saving = 1.0 - (avg_active / 4.0)
 
+    dept_metrics = {}
+    for d, counts in per_dept.items():
+        dp = counts["tp"] / max(1, counts["tp"] + counts["fp"])
+        dr = counts["tp"] / max(1, counts["tp"] + counts["fn"])
+        df1 = 2 * dp * dr / max(1e-9, dp + dr)
+        dept_metrics[d] = {**counts, "precision": round(dp, 4), "recall": round(dr, 4), "f1": round(df1, 4)}
+
     return {
         "protocol": "MARS leakage-safe semantic routing",
         "split": split_name,
+        "blinded": blinded,
         "queries_evaluated": len(per_case),
         "micro_precision": precision,
         "micro_recall": recall,
@@ -342,6 +370,7 @@ def run_routing_evaluation(*, split_name: str = "test", max_queries: int | None 
         "exact_match_rate": exact_match,
         "avg_active_departments": avg_active,
         "estimated_agent_call_reduction_vs_static": saving,
+        "per_department": dept_metrics,
         "latency_ms": _latency_summary(latency_ms),
         "per_case": per_case,
     }
@@ -387,6 +416,7 @@ def main() -> None:
     parser.add_argument("--mode", default="split", choices=["split", "multicorp", "all"])
     parser.add_argument("--split", default="test", choices=["train", "validation", "test"])
     parser.add_argument("--max-queries", type=int, default=None)
+    parser.add_argument("--blinded", action="store_true", help="Strip department and cross_dept_impact fields from router query")
     parser.add_argument(
         "--output",
         default=str(REPO_ROOT / "evaluation" / "artifacts" / "routing_results.json"),
@@ -394,7 +424,7 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.mode in ("split", "all"):
-        res = run_routing_evaluation(split_name=args.split, max_queries=args.max_queries)
+        res = run_routing_evaluation(split_name=args.split, max_queries=args.max_queries, blinded=args.blinded)
         output = Path(args.output)
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(res, indent=2), encoding="utf-8")

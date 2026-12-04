@@ -90,20 +90,33 @@ def run_graph(
     model: str | None = None,
     force_pipeline: bool = False,
     raise_on_rate_limit: bool = False,
+    as_of_date: str | None = None,
+    exclude_case_id: str | None = None,
 ) -> tuple[str, dict]:
     """
-    Execute the graph for one user query and return (final_decision_str, retrieved_cases_dict).
+    Execute the graph and return (final_output_text, retrieved_cases_by_department).
 
     `model` is optional and, when given, is written into the thread's
     checkpointed state as "<provider>:<model>" (see settings.AVAILABLE_MODELS).
     `force_pipeline`: when True, forces execution through the multi-agent decision pipeline.
     `raise_on_rate_limit`: when True, re-raises RateLimitError instead of returning formatted markdown.
+    `as_of_date`: optional ISO date cutoff; excludes cases on/after this date and future outcomes.
+    `exclude_case_id`: optional case_id to exclude from retrieval (prevents self-retrieval).
     """
     start_time = time.time()
     preview = user_input.replace("\n", " ")[:60]
     logger.info(f"[Graph] Starting execution (thread='{thread_id}', model='{model or 'default'}', query=\"{preview}\")")
 
-    initial_state: Dict[str, Any] = {"messages": [{"role": "user", "content": user_input}]}
+    # Seed per-turn fields explicitly so stale values from earlier turns on
+    # the same thread cannot survive if a downstream node skips or fails.
+    initial_state: Dict[str, Any] = {
+        "messages": [{"role": "user", "content": user_input}],
+        "problem_statement": user_input,
+        "as_of_date": as_of_date,
+        "exclude_case_id": exclude_case_id,
+        "final_output": None,
+        "retrieved_cases": None,
+    }
     if model:
         initial_state["model"] = model
     if force_pipeline:
@@ -113,7 +126,9 @@ def run_graph(
     config = {"configurable": {"thread_id": thread_id}}
     try:
         final_state = graph.invoke(initial_state, config=config)
-        output_text = final_state.get("final_output") or final_state.get("final_decision") or "No output generated."
+        output_text = final_state.get("final_output")
+        if not isinstance(output_text, str) or not output_text.strip():
+            raise RuntimeError("Graph completed without producing a final_output.")
         retrieved_cases = final_state.get("retrieved_cases") or {}
         elapsed = time.time() - start_time
         route = final_state.get("route", "pipeline")

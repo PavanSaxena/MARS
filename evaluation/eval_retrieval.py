@@ -150,9 +150,10 @@ class HybridIndex:
         dense_weight: float = 0.65,
         use_mmr: bool = False,
         mmr_lambda: float = 0.65,
+        bm25_index: Optional[BM25Index] = None,
     ):
         self.docs = list(docs)
-        self.bm25 = BM25Index(self.docs)
+        self.bm25 = bm25_index if bm25_index is not None else BM25Index(self.docs)
         self.dense_weight = dense_weight
         self.use_mmr = use_mmr
         self.mmr_lambda = mmr_lambda
@@ -235,10 +236,21 @@ class BM25Retriever:
         for t, freq in self.df.items():
             self.idf[t] = math.log((self.N - freq + 0.5) / (freq + 0.5) + 1.0)
 
-    def retrieve(self, query: str, k: int = 5) -> List[Dict[str, Any]]:
+    def retrieve(
+        self,
+        query: str,
+        k: int = 5,
+        as_of_date: Optional[str] = None,
+        target_case_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         tokens = list(_service_tokenize(query)) if _service_tokenize else tokenize(query)
         scores = []
         for i in range(self.N):
+            doc = self.corpus[i]
+            if target_case_id and doc.get("case_id") == target_case_id:
+                continue
+            if as_of_date and str(doc.get("decision_date", ""))[:10] >= str(as_of_date)[:10]:
+                continue
             doc_len = self.doc_lens[i]
             tf = Counter(self.doc_tokens[i])
             score = 0.0
@@ -267,14 +279,27 @@ class NaiveDenseRetriever:
         self.corpus = corpus
         self.corpus_embeddings = corpus_embeddings
 
-    def retrieve(self, query_emb: np.ndarray, k: int = 5) -> List[Dict[str, Any]]:
+    def retrieve(
+        self,
+        query_emb: np.ndarray,
+        k: int = 5,
+        as_of_date: Optional[str] = None,
+        target_case_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         scores = np.dot(self.corpus_embeddings, query_emb)
-        top_indices = np.argsort(scores)[::-1][:k]
+        order = np.argsort(scores)[::-1]
         results = []
-        for idx in top_indices:
-            res = dict(self.corpus[idx])
+        for idx in order:
+            doc = self.corpus[idx]
+            if target_case_id and doc.get("case_id") == target_case_id:
+                continue
+            if as_of_date and str(doc.get("decision_date", ""))[:10] >= str(as_of_date)[:10]:
+                continue
+            res = dict(doc)
             res["score"] = float(scores[idx])
             results.append(res)
+            if len(results) >= k:
+                break
         return results
 
 
@@ -290,7 +315,7 @@ class MARSHybridRetriever:
         self,
         query: str,
         query_emb: np.ndarray,
-        target_department: str,
+        target_department: Optional[str] = None,
         k: int = 5,
         as_of_date: Optional[str] = None,
         cross_dept_impact: Optional[str] = None,
@@ -298,7 +323,7 @@ class MARSHybridRetriever:
     ) -> List[Dict[str, Any]]:
         # Dense scores
         dense_scores = np.dot(self.corpus_embeddings, query_emb)
-        # BM25 scores
+        # BM25 scores (all docs; temporal & target filters applied below)
         bm25_raw = self.bm25.retrieve(query, k=len(self.corpus))
         bm25_score_map = {d["case_id"]: d["score"] for d in bm25_raw}
         max_bm25 = max(bm25_score_map.values()) if bm25_score_map else 1.0
@@ -317,7 +342,8 @@ class MARSHybridRetriever:
             # LEAKAGE FIX: Exclude the target case itself to prevent self-retrieval
             if target_case_id and doc.get("case_id") == target_case_id:
                 continue
-            if as_of_date and doc.get("decision_date", "") > as_of_date:
+            # STRICT TEMPORAL FIX: Exclude same-date and future decisions
+            if as_of_date and str(doc.get("decision_date", ""))[:10] >= str(as_of_date)[:10]:
                 continue
 
             cid = doc["case_id"]
@@ -325,14 +351,17 @@ class MARSHybridRetriever:
             b_score = bm25_score_map.get(cid, 0.0) / max(1e-6, max_bm25)
             doc_dept = (doc.get("department") or "").capitalize()
 
-            if doc_dept == target_cap:
-                dept_match = 1.0
-            elif doc_dept in impacted_set:
-                dept_match = 0.85
+            if not target_cap and not impacted_set:
+                raw_score = 0.65 * d_score + 0.35 * b_score
             else:
-                dept_match = 0.35
+                if doc_dept == target_cap:
+                    dept_match = 1.0
+                elif doc_dept in impacted_set:
+                    dept_match = 0.85
+                else:
+                    dept_match = 0.35
+                raw_score = 0.55 * d_score + 0.25 * b_score + 0.20 * dept_match
 
-            raw_score = 0.55 * d_score + 0.25 * b_score + 0.20 * dept_match
             hybrid_candidates.append({
                 "idx": idx,
                 "doc": doc,
@@ -403,25 +432,33 @@ def _jaccard(a: Set[str], b: Set[str]) -> float:
     return len(a & b) / len(a | b)
 
 
-def compute_ndcg_at_k(retrieved_docs: List[Dict[str, Any]], target_doc: Dict[str, Any], k: int = 5) -> float:
+def compute_ndcg_at_k(
+    retrieved_docs: List[Dict[str, Any]],
+    target_doc: Dict[str, Any],
+    k: int = 5,
+    corpus: Optional[Sequence[Dict[str, Any]]] = None,
+) -> float:
+    """Compute bounded nDCG@k in [0, 1] using non-self historical relevance."""
     target_id = target_doc.get("case_id")
     target_dept = target_doc.get("department")
     target_action = target_doc.get("action_type")
 
-    dcg = 0.0
-    for i, doc in enumerate(retrieved_docs[:k]):
-        gain = 0.0
+    def _gain(doc: Dict[str, Any]) -> float:
         if doc.get("case_id") == target_id:
-            gain = 3.0
-        elif doc.get("department") == target_dept and doc.get("action_type") == target_action:
-            gain = 2.0
-        elif doc.get("department") == target_dept:
-            gain = 1.0
+            return 0.0
+        if doc.get("department") == target_dept and doc.get("action_type") == target_action:
+            return 2.0
+        if doc.get("department") == target_dept:
+            return 1.0
+        return 0.0
 
-        dcg += gain / math.log2(i + 2)
-
-    idcg = 3.0 / math.log2(2) + 2.0 / math.log2(3) + 1.0 / math.log2(4)
-    return dcg / max(1e-9, idcg)
+    dcg = sum(_gain(doc) / math.log2(i + 2) for i, doc in enumerate(retrieved_docs[:k]))
+    if corpus is not None:
+        ideal_gains = sorted((_gain(doc) for doc in corpus), reverse=True)[:k]
+    else:
+        ideal_gains = [2.0] * k
+    idcg = sum(g / math.log2(i + 2) for i, g in enumerate(ideal_gains))
+    return min(1.0, dcg / idcg) if idcg > 0 else 0.0
 
 
 def evaluate_retriever(
@@ -431,6 +468,7 @@ def evaluate_retriever(
     corpus: List[Dict[str, Any]],
     k: int = 5,
 ) -> Dict[str, Any]:
+    """Evaluate retriever on non-self historical relevance under strict temporal rules."""
     hits_at_1 = 0
     hits_at_3 = 0
     hits_at_5 = 0
@@ -442,58 +480,90 @@ def evaluate_retriever(
     total_retrieved = 0
     cross_dept_hits = 0
     cross_dept_opportunities = 0
+    leakage_violations = 0
+    per_case_records = []
 
     for item in queries:
         target_id = item["case_id"]
+        target_dt = str(item.get("decision_date", ""))[:10]
         target_dept = (item.get("department") or "").capitalize()
+        target_action = item.get("action_type")
         impacted_str = item.get("cross_dept_impact", "")
         raw_depts = [d.strip().capitalize() for d in re.split(r"[;,]", impacted_str)] if impacted_str else []
         impacted_depts = [d for d in raw_depts if d and d != target_dept]
+
+        visible_for_query = [
+            d for d in corpus
+            if d.get("case_id") != target_id
+            and (not target_dt or str(d.get("decision_date", ""))[:10] < target_dt)
+        ]
+        relevant_ids = {
+            d["case_id"]
+            for d in visible_for_query
+            if (d.get("department") or "").capitalize() == target_dept
+            and d.get("action_type") == target_action
+        }
 
         start_t = time.perf_counter()
         retrieved_docs = retriever_fn(item)
         latencies.append((time.perf_counter() - start_t) * 1000)
 
         retrieved_ids = [d.get("case_id") for d in retrieved_docs]
+        for d in retrieved_docs:
+            if d.get("case_id") == target_id or (
+                target_dt and str(d.get("decision_date", ""))[:10] >= target_dt
+            ):
+                leakage_violations += 1
 
-        if len(retrieved_ids) > 0 and retrieved_ids[0] == target_id:
+        if len(retrieved_ids) > 0 and retrieved_ids[0] in relevant_ids:
             hits_at_1 += 1
-        if target_id in retrieved_ids[:3]:
+        if any(cid in relevant_ids for cid in retrieved_ids[:3]):
             hits_at_3 += 1
-        if target_id in retrieved_ids[:5]:
+        if any(cid in relevant_ids for cid in retrieved_ids[:5]):
             hits_at_5 += 1
 
-        if target_id in retrieved_ids:
-            rank = retrieved_ids.index(target_id) + 1
-            reciprocal_ranks.append(1.0 / rank)
-        else:
-            reciprocal_ranks.append(0.0)
+        rr = 0.0
+        for rank_idx, cid in enumerate(retrieved_ids, start=1):
+            if cid in relevant_ids:
+                rr = 1.0 / rank_idx
+                break
+        reciprocal_ranks.append(rr)
 
-        ndcg_scores.append(compute_ndcg_at_k(retrieved_docs, item, k=5))
+        ndcg = compute_ndcg_at_k(retrieved_docs, item, k=k, corpus=visible_for_query)
+        ndcg_scores.append(ndcg)
 
-        for d in retrieved_docs[:5]:
+        for d in retrieved_docs[:k]:
             total_retrieved += 1
             if (d.get("department") or "").capitalize() == target_dept:
                 dept_correct_count += 1
 
         if impacted_depts:
             cross_dept_opportunities += 1
-            retrieved_depts = {(d.get("department") or "").capitalize() for d in retrieved_docs[:5]}
+            retrieved_depts = {(d.get("department") or "").capitalize() for d in retrieved_docs[:k]}
             if any(imp in retrieved_depts for imp in impacted_depts):
                 cross_dept_hits += 1
 
-    N = len(queries)
+        per_case_records.append({
+            "case_id": target_id,
+            "retrieved_ids": retrieved_ids[:k],
+            "mrr": round(rr, 4),
+            "ndcg_at_5": round(ndcg, 4),
+        })
+
+    N = max(1, len(queries))
     return {
         "system": name,
-        "queries_evaluated": N,
-        "recall_at_1": round(hits_at_1 / N, 4),
-        "recall_at_3": round(hits_at_3 / N, 4),
-        "recall_at_5": round(hits_at_5 / N, 4),
-        "mrr": round(float(np.mean(reciprocal_ranks)), 4),
-        "ndcg_at_5": round(float(np.mean(ndcg_scores)), 4),
+        "queries_evaluated": len(queries),
+        "hit_at_1": round(hits_at_1 / N, 4),
+        "hit_at_3": round(hits_at_3 / N, 4),
+        "hit_at_5": round(hits_at_5 / N, 4),
+        "mrr": round(float(np.mean(reciprocal_ranks)) if reciprocal_ranks else 0.0, 4),
+        "ndcg_at_5": round(float(np.mean(ndcg_scores)) if ndcg_scores else 0.0, 4),
         "dept_routing_precision": round(dept_correct_count / max(1, total_retrieved), 4),
         "cross_dept_recall": round(cross_dept_hits / max(1, cross_dept_opportunities), 4) if cross_dept_opportunities > 0 else 1.0,
-        "mean_latency_ms": round(float(np.mean(latencies)), 2),
+        "leakage_violations": leakage_violations,
+        "mean_latency_ms": round(float(np.mean(latencies)) if latencies else 0.0, 2),
+        "per_case": per_case_records,
     }
 
 
@@ -539,7 +609,14 @@ def run_retrieval_evaluation(
 
     systems = ["bm25", "hybrid_lexical_proxy"]
     if include_dense:
-        systems.extend(["dense", "hybrid_mmr"])
+        systems.extend(["dense", "hybrid", "hybrid_mmr"])
+
+    case_emb_map: Dict[str, np.ndarray] = {}
+    if include_dense:
+        all_texts = [decision_text(c) for c in cases]
+        all_embs = np.array(get_embeddings(all_texts), dtype=np.float32)
+        all_embs = all_embs / np.maximum(1e-9, np.linalg.norm(all_embs, axis=1, keepdims=True))
+        case_emb_map = {c.case_id: all_embs[i] for i, c in enumerate(cases)}
 
     per_system_metrics: Dict[str, List[Dict[str, float]]] = {s: [] for s in systems}
     leakage_violations = []
@@ -554,6 +631,8 @@ def run_retrieval_evaluation(
         corpus_ids = {d["case_id"] for d in corpus}
         if case.case_id in corpus_ids:
             leakage_violations.append({"case_id": case.case_id, "violation": "target_case_in_visible_corpus"})
+        if any(d["decision_date"] >= case.decision_date for d in corpus):
+            leakage_violations.append({"case_id": case.case_id, "violation": "same_or_future_date_in_visible_corpus"})
 
         exact_rel, graded_rel = relevance_sets(case, corpus)
         bm25_index = BM25Index(corpus)
@@ -564,31 +643,63 @@ def run_retrieval_evaluation(
 
         hybrid_proxy_retrieved = [
             doc["case_id"]
-            for doc, _ in HybridIndex(corpus, dense_weight=0.0, use_mmr=True).retrieve(query, k=10)
+            for doc, _ in HybridIndex(corpus, dense_weight=0.0, use_mmr=True, bm25_index=bm25_index).retrieve(query, k=10)
         ]
         retrieved_map["hybrid_lexical_proxy"] = hybrid_proxy_retrieved
 
         if include_dense:
-            dense_index = DenseIndex(corpus)
-            retrieved_map["dense"] = [doc["case_id"] for doc, _ in dense_index.retrieve(query, k=10)]
-            hybrid_mmr_index = HybridIndex(corpus, dense_weight=0.65, use_mmr=True)
-            retrieved_map["hybrid_mmr"] = [doc["case_id"] for doc, _ in hybrid_mmr_index.retrieve(query, k=10)]
+            corpus_embs = np.array([case_emb_map[d["case_id"]] for d in corpus], dtype=np.float32)
+            q_emb = np.array(get_embedding(query), dtype=np.float32)
+            q_emb = q_emb / max(1e-9, float(np.linalg.norm(q_emb)))
+            dense_scores = corpus_embs @ q_emb
+            dense_order = np.argsort(-dense_scores)[:10]
+            retrieved_map["dense"] = [corpus[i]["case_id"] for i in dense_order]
+
+            bm25_norm = _minmax(bm25_index.scores(query))
+            dense_norm = _minmax(dense_scores)
+            combined = 0.35 * bm25_norm + 0.65 * dense_norm
+            hybrid_order = np.argsort(-combined)[:10]
+            retrieved_map["hybrid"] = [corpus[i]["case_id"] for i in hybrid_order]
+
+            # MMR over top-30 hybrid candidates
+            doc_tokens = [set(tokenize(str(d.get("decision_text", "")))) for d in corpus]
+            candidates = list(np.argsort(-combined)[: min(len(corpus), 30)])
+            selected: List[int] = []
+            while candidates and len(selected) < 10:
+                if not selected:
+                    selected.append(candidates.pop(0))
+                    continue
+                best = max(
+                    candidates,
+                    key=lambda idx: 0.65 * float(combined[idx])
+                    - 0.35 * max((_jaccard(doc_tokens[idx], doc_tokens[s]) for s in selected), default=0.0),
+                )
+                candidates.remove(best)
+                selected.append(best)
+            retrieved_map["hybrid_mmr"] = [corpus[i]["case_id"] for i in selected]
 
         case_entry: Dict[str, Any] = {
             "case_id": case.case_id,
             "department": case.department,
             "decision_date": case.decision_date,
+            "visible_corpus_size": len(corpus),
+            "exact_relevant_count": len(exact_rel),
             "systems": {},
         }
 
         corpus_map = {d["case_id"]: d for d in corpus}
         for system_name, retrieved_ids in retrieved_map.items():
             metrics = binary_relevance_metrics(retrieved_ids, exact_rel, k_values=(1, 3, 5, 10))
+            metrics["ndcg_at_5"] = ndcg_at_k(retrieved_ids, graded_rel, k=5)
+            metrics["ndcg_at_10"] = ndcg_at_k(retrieved_ids, graded_rel, k=10)
             retrieved_docs = [corpus_map[cid] for cid in retrieved_ids if cid in corpus_map]
             metrics["diversity_at_10"] = intra_list_diversity(retrieved_docs)
+            metrics["dept_precision_at_5"] = (
+                sum(1 for d in retrieved_docs[:5] if d.get("department") == case.department) / max(1, len(retrieved_docs[:5]))
+            )
             per_system_metrics[system_name].append(metrics)
             case_entry["systems"][system_name] = {
-                "retrieved_case_ids": retrieved_ids[:5],
+                "retrieved_case_ids": retrieved_ids[:10],
                 "metrics": metrics,
             }
 
@@ -597,7 +708,7 @@ def run_retrieval_evaluation(
     summary = {system_name: mean_dicts(rows) for system_name, rows in per_system_metrics.items()}
     unavailable = []
     if not include_dense:
-        unavailable = ["dense", "hybrid_mmr (requires embeddings)"]
+        unavailable = ["dense", "hybrid", "hybrid_mmr (requires --include-dense)"]
 
     result = {
         "protocol": "MARS leakage-safe temporal retrieval evaluation",
@@ -616,17 +727,23 @@ def run_retrieval_evaluation(
     return result
 
 
-def run_retrieval_benchmark(corpus: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
-    """Execute full BEIR / RAGChecker retrieval benchmark on dataset."""
+def run_retrieval_benchmark(
+    corpus: Optional[List[Dict[str, Any]]] = None,
+    *,
+    split_name: str = "test",
+    output_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Execute leakage-safe retrieval benchmark on chronological split (no oracle hints or self-retrieval)."""
     if corpus is None:
         corpus = load_verified_dataset()
-    N = len(corpus)
-    print("=" * 80)
-    print(f"RUNNING TIME-SAFE RETRIEVAL BENCHMARK ON FULL CORPUS ({N} CASES)")
-    print("Literature Standard: Thakur et al. (BEIR NeurIPS 2021) & Ru et al. (NeurIPS 2024)")
-    print("=" * 80)
 
-    print(f"Loaded {N} decision cases. Computing embeddings...")
+    splits = split_cases(load_cases())
+    eval_ids = {c.case_id for c in splits.get(split_name, [])}
+    queries = [d for d in corpus if d.get("case_id") in eval_ids] if eval_ids else corpus
+
+    print("=" * 80)
+    print(f"RUNNING LEAKAGE-SAFE RETRIEVAL BENCHMARK ({len(queries)} {split_name} queries / {len(corpus)} corpus)")
+    print("=" * 80)
 
     docs_text = [
         f"Decision Title: {d['decision_title']}\nDescription: {d['decision_description']}\nRationale: {d['decision_rationale']}\nDepartment: {d['department']}"
@@ -641,48 +758,71 @@ def run_retrieval_benchmark(corpus: Optional[List[Dict[str, Any]]] = None) -> Di
     naive_dense = NaiveDenseRetriever(corpus, corpus_embeddings)
     mars_hybrid = MARSHybridRetriever(corpus, corpus_embeddings)
 
-    query_texts = [item["benchmark_query"] for item in corpus]
+    query_texts = [item["benchmark_query"] for item in queries]
     query_embeddings = np.array(get_embeddings(query_texts), dtype=np.float32)
     q_norms = np.linalg.norm(query_embeddings, axis=1, keepdims=True)
     query_embeddings = query_embeddings / np.maximum(1e-9, q_norms)
+    q_idx_map = {item["case_id"]: i for i, item in enumerate(queries)}
+
+    try:
+        from app.reasoning.semantic_router import route_departments_semantically
+    except ImportError:
+        from backend.app.reasoning.semantic_router import route_departments_semantically
+
+    _dept_display = {"finance": "Finance", "legal": "Legal", "operations": "Operations", "rd": "R&D"}
 
     def call_bm25(item):
-        return bm25.retrieve(item["benchmark_query"], k=5)
+        return bm25.retrieve(
+            item["benchmark_query"],
+            k=5,
+            as_of_date=item.get("decision_date"),
+            target_case_id=item.get("case_id"),
+        )
 
     def call_naive_dense(item):
-        idx = corpus.index(item)
-        return naive_dense.retrieve(query_embeddings[idx], k=5)
+        idx = q_idx_map[item["case_id"]]
+        return naive_dense.retrieve(
+            query_embeddings[idx],
+            k=5,
+            as_of_date=item.get("decision_date"),
+            target_case_id=item.get("case_id"),
+        )
 
     def call_mars(item):
-        idx = corpus.index(item)
+        idx = q_idx_map[item["case_id"]]
+        routed, _ = route_departments_semantically(item["benchmark_query"])
+        primary_dept = _dept_display.get(routed[0], "") if routed else None
+        cross_hint = ";".join(_dept_display[d] for d in routed[1:] if d in _dept_display) or None
         return mars_hybrid.retrieve(
             query=item["benchmark_query"],
             query_emb=query_embeddings[idx],
-            target_department=item["department"],
+            target_department=primary_dept,
             k=5,
             as_of_date=item.get("decision_date"),
-            cross_dept_impact=item.get("cross_dept_impact"),
+            cross_dept_impact=cross_hint,
+            target_case_id=item.get("case_id"),
         )
 
     print("\n1/3 Evaluating Baseline R1: BM25 Lexical Retrieval...")
-    res_bm25 = evaluate_retriever("Baseline R1: BM25 Lexical", call_bm25, corpus, corpus)
+    res_bm25 = evaluate_retriever("Baseline R1: BM25 Lexical", call_bm25, queries, corpus)
 
     print("2/3 Evaluating Baseline R2: Naive Dense Vector Retrieval...")
-    res_dense = evaluate_retriever("Baseline R2: Naive Dense Vector", call_naive_dense, corpus, corpus)
+    res_dense = evaluate_retriever("Baseline R2: Naive Dense Vector", call_naive_dense, queries, corpus)
 
-    print("3/3 Evaluating Proposed MARS: Domain-Filtered Hybrid + MMR + Cross-Dept...")
-    res_mars = evaluate_retriever("MARS: Hybrid + MMR + Cross-Dept", call_mars, corpus, corpus)
+    print("3/3 Evaluating Proposed MARS: Semantic-Routed Hybrid + MMR...")
+    res_mars = evaluate_retriever("MARS: Hybrid + MMR + Semantic Routing", call_mars, queries, corpus)
 
     results = {
-        "benchmark": "MARS Multi-Year Retrieval Benchmark (2023-2026)",
-        "dataset_size": N,
+        "benchmark": "MARS Leakage-Safe Temporal Retrieval Benchmark",
+        "split": split_name,
+        "corpus_size": len(corpus),
+        "queries_evaluated": len(queries),
         "metrics": [res_bm25, res_dense, res_mars],
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
 
-    out_dir = MARS_DIR / "evaluation" / "results"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / "retrieval_results.json"
+    out_path = output_path or (MARS_DIR / "evaluation" / "results" / "retrieval_results.json")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
     print(f"\nResults saved to: {out_path}")
 

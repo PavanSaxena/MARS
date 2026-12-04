@@ -70,6 +70,8 @@ def get_similar_cases(
     similarity_floor: Optional[float] = None,
     mmr_lambda: Optional[float] = None,
     k: Optional[int] = None,
+    as_of_date: Optional[str] = None,
+    exclude_case_id: Optional[str] = None,
 ) -> List[dict]:
     """
     Retrieve top candidate cases (e.g. 20-30), rerank them based on contextual
@@ -85,6 +87,8 @@ def get_similar_cases(
         similarity_floor: Soft similarity floor to reject non-relevance noise (default: settings.RETRIEVAL_SIMILARITY_FLOOR).
         mmr_lambda:       MMR balance parameter (1.0 = purely relevant, 0.0 = purely diverse).
         k:                Backward compatibility alias for max_cases.
+        as_of_date:       Optional ISO date cutoff; excludes decisions on/after this date.
+        exclude_case_id:  Optional case_id to exclude (prevents target self-retrieval).
 
     Returns:
         List of selected case documents formatted as dicts.
@@ -96,7 +100,13 @@ def get_similar_cases(
     mmr_lambda = mmr_lambda if mmr_lambda is not None else getattr(settings, "RETRIEVAL_MMR_LAMBDA", 0.65)
 
     # 1. Fetch Candidate Pool (20-30 candidates from vector DB)
-    rows = retrieve_cases(query=query, k=candidate_count, domain=domain)
+    rows = retrieve_cases(
+        query=query,
+        k=candidate_count,
+        domain=domain,
+        as_of_date=as_of_date,
+        exclude_case_id=exclude_case_id,
+    )
 
     if not rows:
         return []
@@ -250,6 +260,8 @@ class CaseRetrievalService:
         min_cases: Optional[int] = None,
         max_cases: Optional[int] = None,
         similarity_floor: Optional[float] = None,
+        as_of_date: Optional[str] = None,
+        exclude_case_id: Optional[str] = None,
     ) -> List[dict]:
         return get_similar_cases(
             query=query,
@@ -258,4 +270,6 @@ class CaseRetrievalService:
             min_cases=min_cases,
             max_cases=max_cases,
             similarity_floor=similarity_floor,
+            as_of_date=as_of_date,
+            exclude_case_id=exclude_case_id,
         )

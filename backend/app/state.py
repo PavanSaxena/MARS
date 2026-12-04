@@ -7,6 +7,9 @@ class State(TypedDict):
     messages: Annotated[list, add_messages]
     model: Optional[str]  # "<provider>:<model>" — see app.core.config.settings.AVAILABLE_MODELS
     route: Optional[str]  # "pipeline" | "chat" — set by app.agents.router.classify_intent
+    problem_statement: Optional[str]  # Original user query for this decision-analysis turn
+    as_of_date: Optional[str]  # Optional ISO date cutoff for leakage-safe replay
+    exclude_case_id: Optional[str]  # Optional target case_id excluded from retrieval
     active_departments: Optional[List[str]]  # ["finance", "rd", "legal", "operations"] — dynamically routed
     finance_output: Optional[dict]
     rd_output: Optional[dict]

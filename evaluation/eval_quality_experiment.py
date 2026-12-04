@@ -46,6 +46,9 @@ from evaluation.eval_generation import (
 def run_experiment(
     sample_size: int = 20,
     offset_per_dept: int = 0,
+    split_name: str = "test",
+    deduplicate_templates: bool = True,
+    force_pipeline: bool = False,
     judge_model: str = "qwen/qwen3.8-27b",
     gen_model: str = "groq:qwen/qwen3.8-27b",
     output_filename: str = "quality_experiment_results.json",
@@ -57,7 +60,7 @@ def run_experiment(
     print("=" * 90)
     print("MARS DECISION QUALITY EXPERIMENTAL RUN")
     print(f"Generator Model: {gen_model} | Frontier Judge: {judge_model}")
-    print(f"Sample Size: {sample_size} | Offset Per Dept: {offset_per_dept}")
+    print(f"Split: {split_name} | Sample Size: {sample_size} | Offset Per Dept: {offset_per_dept} | Deduplicate Templates: {deduplicate_templates}")
     print(f"Output File: {output_filename} | Checkpoint: {checkpoint_filename}")
     if systems_to_run:
         print(f"Active Systems Filter: {systems_to_run}")
@@ -65,20 +68,36 @@ def run_experiment(
         print(f"Pre-seed Source: {preseed_file}")
     print("=" * 90)
 
-    # Load verified dataset and pick a balanced stratified test sample
+    # Load verified dataset and filter to requested chronological split
     all_cases = load_verified_dataset()
+    splits = split_cases(load_cases())
+    split_ids = {c.case_id for c in splits.get(split_name, [])} if split_name != "all" else {c["case_id"] for c in all_cases}
+
     cases_by_dept = {"Finance": [], "Operations": [], "R&D": [], "Legal": []}
     for c in all_cases:
+        if c["case_id"] not in split_ids:
+            continue
         dept = c.get("department")
         if dept in cases_by_dept:
             cases_by_dept[dept].append(c)
 
+    import re as _re
     per_dept = max(1, sample_size // 4)
     sample: List[Dict[str, Any]] = []
     for dept, dcases in cases_by_dept.items():
-        # Pick cases with known outcomes and rich conflicts
         sorted_cases = sorted(dcases, key=lambda x: len(str(x.get("conflicting_perspectives", ""))), reverse=True)
-        sample.extend(sorted_cases[offset_per_dept : offset_per_dept + per_dept])
+        if deduplicate_templates:
+            seen_templates = set()
+            unique_cases = []
+            for c in sorted_cases:
+                tmpl = _re.sub(r"\d+", "#", str(c.get("decision_title", "")).strip().lower())
+                if tmpl not in seen_templates:
+                    seen_templates.add(tmpl)
+                    unique_cases.append(c)
+            pool = unique_cases
+        else:
+            pool = sorted_cases
+        sample.extend(pool[offset_per_dept : offset_per_dept + per_dept])
 
     print(f"Selected {len(sample)} stratified cases ({per_dept} per department, offset {offset_per_dept}).")
     for s in sample:
@@ -110,10 +129,10 @@ def run_experiment(
         registry = {
             "G1": ZeroShotLLMSystem(model=gen_model, api_key=api_key),
             "G2": NaiveRAGSystem(corpus=all_cases, corpus_embeddings=corpus_embeddings, model=gen_model, api_key=api_key),
-            "G1": ZeroShotCoTSystem(model=gen_model, api_key=api_key),
-            "G2": MultiPersonaSystem(model=gen_model, api_key=api_key),
-            "G3": HybridRAGSystem(corpus=all_cases, corpus_embeddings=corpus_embeddings, model=gen_model, api_key=api_key),
-            "MARS": MARSSystem(model=gen_model, api_key=api_key),
+            "G3": MultiPersonaSystem(model=gen_model, api_key=api_key),
+            "G4": HybridRAGSystem(corpus=all_cases, corpus_embeddings=corpus_embeddings, model=gen_model, api_key=api_key),
+            "G5": ZeroShotCoTSystem(model=gen_model, api_key=api_key),
+            "MARS": MARSSystem(model=gen_model, api_key=api_key, force_pipeline=force_pipeline),
         }
         if systems_to_run:
             sys_list = []
@@ -121,11 +140,13 @@ def run_experiment(
                 sc = s.strip().upper()
                 if sc in registry:
                     sys_list.append(registry[sc])
-                elif sc in ("ALL", "LEAN"):
-                    return [registry["G1"], registry["G2"], registry["G3"], registry["MARS"]]
+                elif sc == "ALL":
+                    return [registry["G1"], registry["G2"], registry["G3"], registry["G4"], registry["G5"], registry["MARS"]]
+                elif sc == "LEAN":
+                    return [registry["G5"], registry["G3"], registry["G4"], registry["MARS"]]
             return sys_list
-        # Canonical 4-system lean benchmark: Zero-Shot CoT, Multi-Persona, Hybrid RAG, MARS
-        return [registry["G1"], registry["G2"], registry["G3"], registry["MARS"]]
+        # Canonical 4-system lean benchmark: Zero-Shot CoT (G5), Multi-Persona (G3), Hybrid RAG (G4), MARS
+        return [registry["G5"], registry["G3"], registry["G4"], registry["MARS"]]
 
     ref_systems = build_systems_for_key(groq_keys[0] if groq_keys else None)
     active_sys_names = [s.NAME for s in ref_systems]
@@ -295,10 +316,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="MARS Decision Quality Experiment")
     parser.add_argument("--sample-size", type=int, default=20, help="Number of cases to sample")
     parser.add_argument("--offset", type=int, default=0, help="Offset per department")
+    parser.add_argument("--split", type=str, default="test", choices=["train", "validation", "test", "all"], help="Chronological split to sample from")
+    parser.add_argument("--allow-templated-duplicates", action="store_true", help="Do not deduplicate number-normalized title templates")
+    parser.add_argument("--force-pipeline", action="store_true", help="Bypass semantic routing in MARS (static 4-agent fan-out)")
     parser.add_argument("--batch", type=int, default=None, help="Batch index (e.g. 2 for cases 21-40)")
     parser.add_argument("--output", type=str, default=None, help="Output JSON filename")
     parser.add_argument("--checkpoint", type=str, default=None, help="Checkpoint JSON filename")
-    parser.add_argument("--systems", type=str, default=None, help="Comma-separated systems to evaluate: G1,G2,G3,G4,G5,MARS,ALL")
+    parser.add_argument("--systems", type=str, default=None, help="Comma-separated systems to evaluate: G1,G2,G3,G4,G5,MARS,LEAN,ALL")
     parser.add_argument("--preseed", type=str, default=None, help="JSON file in evaluation/results to pre-seed already evaluated systems")
     parser.add_argument("--workers", type=int, default=1, help="Number of worker threads (default 1 for single-key)")
     args = parser.parse_args()
@@ -317,6 +341,9 @@ if __name__ == "__main__":
     run_experiment(
         sample_size=args.sample_size,
         offset_per_dept=offset,
+        split_name=args.split,
+        deduplicate_templates=not args.allow_templated_duplicates,
+        force_pipeline=args.force_pipeline,
         output_filename=out_name,
         checkpoint_filename=ckpt_name,
         systems_to_run=sys_list,

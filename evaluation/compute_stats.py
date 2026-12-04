@@ -49,12 +49,16 @@ def cohens_d(a, b):
     return (np.mean(a) - np.mean(b)) / sp if sp > 0 else 0.0
 
 def wilcox(a, b):
+    diff = np.asarray(a) - np.asarray(b)
+    nz = diff[diff != 0]
+    if len(nz) == 0:
+        return 0.0, 1.0, 0.0
     try:
         w, p = stats.wilcoxon(a, b, alternative='greater')
     except ValueError:
-        w, p = 0.0, 1.0
-    n = len(a)
-    r = 1 - (4 * w) / (n * (n + 1))   # rank-biserial correlation
+        return 0.0, 1.0, 0.0
+    s_total = len(nz) * (len(nz) + 1) / 2.0
+    r = (2.0 * w) / s_total - 1.0   # standard rank-biserial correlation in [-1, 1]
     return w, p, r
 
 def sig(p):

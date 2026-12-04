@@ -27,8 +27,9 @@ In normal operation this file is never run directly by a human — it's
 spawned as a subprocess over stdio by app.mcp.client the first time any
 agent needs a tool, and stays alive for the life of the backend process.
 """
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 import json
+import os
 import re
 from datetime import datetime, timezone
 
@@ -46,22 +47,22 @@ mcp = FastMCP("mars-tools", log_level="ERROR")
 # Shared helpers
 # ---------------------------------------------------------------------------
 
-def _department_case_snapshot(department: str, limit: int = 20) -> Dict[str, Any]:
+def _department_case_snapshot(department: str, limit: int = 20, as_of_date: Optional[str] = None) -> Dict[str, Any]:
     """Fetch recent `decisions` rows for a department, joined with their
-    `outcomes`, and summarize them."""
+    `outcomes`, and summarize them (filtered strictly before `as_of_date` when set)."""
     supabase = get_supabase_client()
     table = settings.SUPABASE_DECISIONS_TABLE  # "decisions"
     outcomes_table = settings.SUPABASE_OUTCOMES_TABLE  # "outcomes"
+    cutoff = as_of_date or os.environ.get("MARS_AS_OF_DATE")
 
-    rows = (
+    query = (
         supabase.table(table)
-        .select(f"decision_title, action_type, decision_date, {outcomes_table}(outcome_label, observation_excerpt)")
+        .select(f"decision_title, action_type, decision_date, {outcomes_table}(outcome_label, observation_date, observation_excerpt)")
         .eq("department", department)
-        .order("decision_date", desc=True)
-        .limit(limit)
-        .execute()
-        .data
     )
+    if cutoff:
+        query = query.lt("decision_date", cutoff)
+    rows = query.order("decision_date", desc=True).limit(limit).execute().data
 
     action_counts: Dict[str, int] = {}
     for row in rows:
@@ -75,6 +76,9 @@ def _department_case_snapshot(department: str, limit: int = 20) -> Dict[str, Any
         if isinstance(outcome, list):
             outcome = outcome[0] if outcome else None
         if not outcome:
+            return "unresolved"
+        obs_date = outcome.get("observation_date")
+        if cutoff and (not obs_date or str(obs_date)[:10] > str(cutoff)[:10]):
             return "unresolved"
         return outcome.get("observation_excerpt") or outcome.get("outcome_label") or "unresolved"
 
@@ -257,6 +261,30 @@ def get_law(law_name_or_id: str, country: str) -> str:
 def search_regulations(query: str, country: str) -> str:
     """Search regulations and subordinate legislation."""
     return _legal_search(query, country, "regulation")
+
+
+@mcp.tool(name="get_regulation")
+def get_regulation(regulation_name_or_id: str, country: str) -> str:
+    """Resolve and retrieve the official text of a regulation where supported."""
+    provider, error = _legal_provider(country)
+    if error == "unrecognized":
+        return _legal_json({"error": "invalid_country", "country": country,
+                            "supported_jurisdictions": list_supported_jurisdictions()})
+    if error == "unsupported":
+        return _legal_json({"results": _legal_discovery(regulation_name_or_id, country, "regulation"),
+                            "authoritative_verification": "unavailable"})
+    getter = getattr(provider, "get_regulation", None)
+    if getter is None:
+        return _legal_json({"error": "provider_unavailable",
+                            "message": f"Official regulation text retrieval is not implemented for {country}.",
+                            "authority": "unknown"})
+    try:
+        result = getter(regulation_name_or_id)
+        return _legal_json({"result": result, "provider": provider.source_name,
+                            "authority": provider.authority_level} if result else
+                           {"results": [], "message": "No matching regulation found."})
+    except LegalProviderError as exc:
+        return _legal_json({"error": "provider_unavailable", "message": str(exc), "authority": "unknown"})
 
 
 @mcp.tool(name="list_supported_jurisdictions")
