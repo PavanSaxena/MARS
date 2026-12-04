@@ -140,7 +140,6 @@ def _get_gen_llm(model_id: str = GENERATION_MODEL, api_key: Optional[str] = None
                 api_key=key,
                 max_retries=5,
                 temperature=0.2,
-                max_tokens=600,
             )
         elif provider == "ollama":
             from langchain.chat_models import init_chat_model
