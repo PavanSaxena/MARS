@@ -49,7 +49,7 @@ def run_experiment(
     split_name: str = "test",
     deduplicate_templates: bool = True,
     force_pipeline: bool = False,
-    judge_model: str = "qwen/qwen3.8-27b",
+    judge_model: str = "openai/gpt-oss-120b",
     gen_model: str = "groq:qwen/qwen3.8-27b",
     output_filename: str = "quality_experiment_results.json",
     checkpoint_filename: str = "quality_experiment_checkpoint.json",
@@ -319,6 +319,8 @@ if __name__ == "__main__":
     parser.add_argument("--split", type=str, default="test", choices=["train", "validation", "test", "all"], help="Chronological split to sample from")
     parser.add_argument("--allow-templated-duplicates", action="store_true", help="Do not deduplicate number-normalized title templates")
     parser.add_argument("--force-pipeline", action="store_true", help="Bypass semantic routing in MARS (static 4-agent fan-out)")
+    parser.add_argument("--gen-model", type=str, default="groq:qwen/qwen3.8-27b", help="Generator model ID")
+    parser.add_argument("--judge-model", type=str, default="openai/gpt-oss-120b", help="Independent frontier judge model ID")
     parser.add_argument("--batch", type=int, default=None, help="Batch index (e.g. 2 for cases 21-40)")
     parser.add_argument("--output", type=str, default=None, help="Output JSON filename")
     parser.add_argument("--checkpoint", type=str, default=None, help="Checkpoint JSON filename")
@@ -344,6 +346,8 @@ if __name__ == "__main__":
         split_name=args.split,
         deduplicate_templates=not args.allow_templated_duplicates,
         force_pipeline=args.force_pipeline,
+        judge_model=args.judge_model,
+        gen_model=args.gen_model,
         output_filename=out_name,
         checkpoint_filename=ckpt_name,
         systems_to_run=sys_list,

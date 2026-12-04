@@ -211,6 +211,23 @@ def _format_contrastive_case_context(cases: List[dict]) -> str:
     return "\n\n".join(sections)
 
 
+def _build_retrieval_query(query: str) -> str:
+    """Extract concise title/description fields from structured prompts for dense retrieval."""
+    if not query or "Decision Title:" not in query:
+        return query
+    title_m = re.search(r"Decision Title:\s*(.+)", query)
+    desc_m = re.search(r"Description:\s*(.+)", query)
+    dept_m = re.search(r"Department:\s*(.+)", query)
+    parts = []
+    if title_m:
+        parts.append(f"Decision Title: {title_m.group(1).strip()}")
+    if desc_m:
+        parts.append(f"Description: {desc_m.group(1).strip()}")
+    if dept_m:
+        parts.append(f"Department: {dept_m.group(1).strip()}")
+    return " ".join(parts) if parts else query
+
+
 def retrieve_case_context(
     query: str,
     domain: str,
@@ -223,11 +240,12 @@ def retrieve_case_context(
 ) -> Tuple[List[dict], str, List[str]]:
     """Retrieve similar cases and return cases, rendered case text, and warning flags."""
     warnings: List[str] = []
+    retrieval_query = _build_retrieval_query(query)
 
     try:
         logger.info("retrieval_started domain=%s", domain)
         cases = get_similar_cases(
-            query=query,
+            query=retrieval_query,
             domain=domain,
             candidate_count=candidate_count,
             min_cases=min_cases,
