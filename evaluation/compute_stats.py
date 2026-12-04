@@ -5,11 +5,11 @@ Results file schema: per_system -> list of case dicts with keys:
   case_id, department, action_alignment, conflict_awareness,
   factual_grounding, risk_foresight, composite
 """
-import json, numpy as np
+import argparse, json, numpy as np
 from scipy import stats
 from pathlib import Path
 
-RESULTS_FILE = Path(__file__).parent / "results" / "quality_experiment_results_clean4.json"
+RESULTS_FILE = Path(__file__).parent / "results" / "quality_experiment_results_100case.json"
 
 METRICS      = ["action_alignment","conflict_awareness","factual_grounding","risk_foresight","composite"]
 METRIC_LABELS= ["ActAlign","ConflAware","FactGround","RiskFore","Composite"]
@@ -65,13 +65,17 @@ def sig(p):
     return "***" if p < 0.001 else "**" if p < 0.01 else "*" if p < 0.05 else "ns"
 
 # ── main ─────────────────────────────────────────────────────────────────────
-def main():
-    data = load_data()
+def main(results_file: Path | None = None):
+    data = json.loads((results_file or RESULTS_FILE).read_text())
+    ps = data["per_system"]
+    parsed = {short: {c["case_id"]: c for c in ps[full]} for short, full in SYS_KEYS.items()}
+    data = parsed
     systems = list(SYS_KEYS.keys())
+    n_cases = len(data[systems[0]])
 
     # 1. Overall means ────────────────────────────────────────────────────────
     print("\n" + "="*92)
-    print("1. OVERALL MEAN SCORES  (n=40 cases)")
+    print(f"1. OVERALL MEAN SCORES  (n={n_cases} cases)")
     print("="*92)
     print(f"{'System':<8}" + "".join(f"{m:>12}" for m in METRIC_LABELS))
     print("-"*92)
@@ -140,4 +144,7 @@ def main():
     print("="*92)
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="Compute MARS G-Eval statistics.")
+    parser.add_argument("--file", type=Path, default=None, help="Path to quality experiment results JSON.")
+    args = parser.parse_args()
+    main(args.file)
