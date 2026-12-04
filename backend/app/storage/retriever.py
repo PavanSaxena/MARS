@@ -16,6 +16,36 @@ _DOMAIN_MAP = {
 }
 
 
+def _enrich_missing_dates(supabase, rows: List[dict]) -> None:
+    """Populate missing decision_date / observation_date when Supabase uses the legacy 4-arg RPC."""
+    if not rows or not hasattr(supabase, "table"):
+        return
+    need_dec = [r.get("case_id") for r in rows if r.get("case_id") and not r.get("decision_date")]
+    need_obs = [r.get("case_id") for r in rows if r.get("case_id") and not r.get("observation_date")]
+    if not need_dec and not need_obs:
+        return
+
+    dec_map: dict[str, str] = {}
+    obs_map: dict[str, str] = {}
+    try:
+        if need_dec:
+            resp = supabase.table("decisions").select("case_id,decision_date").in_("case_id", list(dict.fromkeys(need_dec))).execute()
+            dec_map = {item["case_id"]: item.get("decision_date") for item in (resp.data or []) if item.get("case_id")}
+        if need_obs:
+            resp = supabase.table("outcomes").select("case_id,observation_date").in_("case_id", list(dict.fromkeys(need_obs))).execute()
+            obs_map = {item["case_id"]: item.get("observation_date") for item in (resp.data or []) if item.get("case_id")}
+    except Exception:
+        logger.warning("case_date_enrichment_failed", exc_info=True)
+        return
+
+    for row in rows:
+        cid = row.get("case_id")
+        if not row.get("decision_date") and cid in dec_map:
+            row["decision_date"] = dec_map[cid]
+        if not row.get("observation_date") and cid in obs_map:
+            row["observation_date"] = obs_map[cid]
+
+
 def retrieve_cases(
     query: str,
     k: int = 5,
@@ -44,7 +74,7 @@ def retrieve_cases(
         "case_retrieval_started domain=%s k=%d as_of_date=%s exclude_case_id=%s",
         mapped_domain, k, as_of_date, exclude_case_id,
     )
-    fetch_k = max(k, 50) if (as_of_date or exclude_case_id) else k
+    fetch_k = max(k, 80) if (as_of_date or exclude_case_id) else k
     params = {
         "query_embedding": vector,
         "match_count": fetch_k,
@@ -69,6 +99,8 @@ def retrieve_cases(
 
     rows = list(response.data or [])
     if exclude_case_id or as_of_date:
+        if as_of_date:
+            _enrich_missing_dates(supabase, rows)
         filtered = []
         for row in rows:
             if exclude_case_id and row.get("case_id") == exclude_case_id:
@@ -77,7 +109,7 @@ def retrieve_cases(
             if as_of_date and dec_dt and str(dec_dt)[:10] >= str(as_of_date)[:10]:
                 continue
             obs_dt = row.get("observation_date")
-            if as_of_date and obs_dt and str(obs_dt)[:10] > str(as_of_date)[:10]:
+            if as_of_date and (not obs_dt or str(obs_dt)[:10] > str(as_of_date)[:10]):
                 row = dict(row)
                 row["outcome_label"] = "unresolved"
                 row["outcome_summary"] = "Outcome not yet observed as of query date."
